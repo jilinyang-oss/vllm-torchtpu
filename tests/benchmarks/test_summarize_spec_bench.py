@@ -14,6 +14,9 @@
 
 import json
 from pathlib import Path
+from typing import Any
+
+import pytest
 
 from scripts.vllm.benchmarking.summarize_spec_bench import (
     aggregate_spec_results,
@@ -180,3 +183,113 @@ def test_summarize_spec_bench_low_acceptance_rate_percentage(tmp_path: Path):
     assert round(summary[1][2]["acceptance_rate"], 6) == 0.01
     assert "0.80%" in table_text
     assert "1.00%" in table_text
+
+
+def _write_reps(results_dir: Path, bs: int, reps_by_k: dict[int, list[Any]]) -> None:
+    bs_dir = results_dir / f"bs{bs}"
+    bs_dir.mkdir(parents=True, exist_ok=True)
+    for k, reps in reps_by_k.items():
+        for rep, item in enumerate(reps, start=1):
+            path = bs_dir / f"k{k}_rep{rep}.json"
+            if isinstance(item, bytes):
+                path.write_bytes(item)
+            else:
+                payload = item if isinstance(item, dict) else {"duration": item}
+                path.write_text(json.dumps(payload), encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("k0_reps", "expected_k0_e2e"),
+    [
+        pytest.param([], None, id="missing-k0"),
+        pytest.param([b"{invalid json"], None, id="corrupt-k0"),
+        pytest.param([0.0], 0.0, id="zero-k0"),
+        pytest.param([{"completed": 0}], 0.0, id="missing-duration"),
+        pytest.param([True], 0.0, id="bool"),
+        pytest.param([b'{"duration": NaN}'], 0.0, id="nan"),
+        pytest.param([b'{"duration": Infinity}'], 0.0, id="inf"),
+        pytest.param(["4.0"], 0.0, id="numeric-string"),
+        pytest.param([4.0, 0.0], 2.0, id="mixed-zero"),
+        pytest.param([4.0, {"completed": 100}], 4.0, id="mixed-missing"),
+        pytest.param([4.0, -1.0], 1.5, id="mixed-negative"),
+        pytest.param([4.0, "abc"], 4.0, id="mixed-invalid-string"),
+    ],
+)
+def test_summarize_spec_bench_invalid_k0_speedup_is_none(
+    tmp_path: Path, k0_reps: list[Any], expected_k0_e2e: float | None
+):
+    """Absent or invalid K=0 yields None speedup for the batch and finite JSON."""
+    results_dir = tmp_path / "results"
+    _write_reps(results_dir, 1, {0: k0_reps, 1: [4.0]})
+
+    summary = aggregate_spec_results(results_dir)
+    expected_keys = {1} if expected_k0_e2e is None else {0, 1}
+    expected_e2e = {1: 4.0} if expected_k0_e2e is None else {0: expected_k0_e2e, 1: 4.0}
+    assert {k: v["speedup"] for k, v in summary[1].items()} == dict.fromkeys(
+        expected_keys
+    )
+    assert {k: v["e2e_s"] for k, v in summary[1].items()} == expected_e2e
+    json.dumps(summary, allow_nan=False)
+
+
+def test_summarize_spec_bench_isolation_and_table_rendering(tmp_path: Path):
+    """Invalid rows stay isolated within/across batch sizes and render '-'."""
+    results_dir = tmp_path / "results"
+    _write_reps(results_dir, 1, {0: [4.0], 1: [4.0, 0.0], 2: [8.0]})
+    _write_reps(results_dir, 2, {1: [4.0]})
+
+    summary = aggregate_spec_results(results_dir)
+    assert {k: v["speedup"] for k, v in summary[1].items()} == {0: 1.0, 1: None, 2: 0.5}
+    assert {k: v["e2e_s"] for k, v in summary[1].items()} == {0: 4.0, 1: 2.0, 2: 8.0}
+    assert summary[2][1]["speedup"] is None
+    json.dumps(summary, allow_nan=False)
+
+    bs1_text, bs2_text = format_summary_table(summary).split("max_num_seqs = 2")
+    bs1_cells = {
+        int(parts[0]): parts[2]
+        for line in bs1_text.splitlines()
+        if (parts := line.split()) and parts[0].isdigit()
+    }
+    assert bs1_cells == {0: "1.00", 1: "-", 2: "0.50"}
+    assert "1                  4.00       -" in bs2_text
+
+
+def test_summarize_spec_bench_large_mean_and_ratio_overflow(tmp_path: Path):
+    """Large-float means stay finite; only an overflowing ratio becomes None."""
+    results_dir = tmp_path / "results"
+    _write_reps(results_dir, 1, {0: [1e308, 1e308], 1: [1e308], 2: [1e-308]})
+
+    summary = aggregate_spec_results(results_dir)
+    assert {k: v["speedup"] for k, v in summary[1].items()} == {0: 1.0, 1: 1.0, 2: None}
+    assert {k: v["e2e_s"] for k, v in summary[1].items()} == {
+        0: 1e308,
+        1: 1e308,
+        2: 0.0,
+    }
+    json.dumps(summary, allow_nan=False)
+
+
+@pytest.mark.parametrize(
+    ("k0_durations", "k1_durations", "expected_e2e", "expected_speedup"),
+    [
+        pytest.param(
+            [0.012, 0.016], [0.004, 0.008], (0.01, 0.01), 2.33, id="multi-rep-ms"
+        ),
+        pytest.param([0.004], [0.002], (0.0, 0.0), 2.0, id="sub-centisecond"),
+    ],
+)
+def test_summarize_spec_bench_speedup_uses_unrounded_mean(
+    tmp_path: Path,
+    k0_durations: list[float],
+    k1_durations: list[float],
+    expected_e2e: tuple[float, float],
+    expected_speedup: float,
+):
+    """Speedup uses unrounded mean durations before rounding to two decimals."""
+    results_dir = tmp_path / "results"
+    _write_reps(results_dir, 1, {0: k0_durations, 1: k1_durations})
+
+    summary = aggregate_spec_results(results_dir)
+    assert (summary[1][0]["e2e_s"], summary[1][1]["e2e_s"]) == expected_e2e
+    assert summary[1][0]["speedup"] == 1.0
+    assert summary[1][1]["speedup"] == expected_speedup

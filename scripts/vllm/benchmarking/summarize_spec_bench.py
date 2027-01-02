@@ -26,11 +26,19 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
+import statistics
 import sys
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
+
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+import baseline_policy  # noqa: E402
 
 K_FILE_RE = re.compile(r"^k(\d+)(?:_rep(\d+))?\.json$")
 K_BS_FILE_RE = re.compile(r"^k(\d+)_bs(\d+)(?:_rep(\d+))?\.json$")
@@ -111,12 +119,14 @@ def aggregate_spec_results(results_dir: Path) -> dict[int, dict[int, dict[str, A
 
     for bs in sorted(raw_data.keys()):
         summary[bs] = {}
+        valid_mean_durations: dict[int, float] = {}
         k_entries = raw_data[bs]
 
         # Calculate means per k
         for k in sorted(k_entries.keys()):
             reps = k_entries[k]
-            durations = []
+            durations: list[float] = []
+            all_durations_valid = True
             acceptance_rates = []
             completed_counts = []
             output_throughputs = []
@@ -125,8 +135,11 @@ def aggregate_spec_results(results_dir: Path) -> dict[int, dict[int, dict[str, A
                 dur = _first_present(
                     r, ("duration", "benchmark_duration", "total_latency")
                 )
-                if dur is not None:
-                    durations.append(float(dur))
+                parsed_dur = baseline_policy.finite_number(dur)
+                if parsed_dur is not None:
+                    durations.append(parsed_dur)
+                if parsed_dur is None or parsed_dur <= 0:
+                    all_durations_valid = False
 
                 ar = r.get("spec_decode_acceptance_rate")
                 if ar is not None:
@@ -141,7 +154,9 @@ def aggregate_spec_results(results_dir: Path) -> dict[int, dict[int, dict[str, A
                 if ot is not None:
                     output_throughputs.append(float(ot))
 
-            mean_dur = sum(durations) / len(durations) if durations else 0.0
+            mean_dur = statistics.mean(durations) if durations else 0.0
+            if all_durations_valid and durations:
+                valid_mean_durations[k] = mean_dur
             mean_ar = (
                 sum(acceptance_rates) / len(acceptance_rates)
                 if acceptance_rates
@@ -159,20 +174,20 @@ def aggregate_spec_results(results_dir: Path) -> dict[int, dict[int, dict[str, A
             summary[bs][k] = {
                 "num_speculations": k,
                 "e2e_s": round(mean_dur, 2),
-                "speedup": 1.0,
+                "speedup": None,
                 "acceptance_rate": round(mean_ar, 4) if mean_ar is not None else None,
                 "completed": min_comp,
                 "output_throughput": round(mean_ot, 2),
                 "reps": len(reps),
             }
 
-        # Compute speedup relative to k=0
-        base_dur = summary[bs].get(0, {}).get("e2e_s")
-        for k in summary[bs]:
-            if base_dur and base_dur > 0 and summary[bs][k]["e2e_s"] > 0:
-                summary[bs][k]["speedup"] = round(base_dur / summary[bs][k]["e2e_s"], 2)
-            else:
-                summary[bs][k]["speedup"] = 1.0
+        # Compute speedup relative to k=0 using unrounded means.
+        base_dur = valid_mean_durations.get(0)
+        if base_dur is not None:
+            for k, mean_dur in valid_mean_durations.items():
+                ratio = base_dur / mean_dur
+                if math.isfinite(ratio):
+                    summary[bs][k]["speedup"] = round(ratio, 2)
 
     return summary
 
@@ -189,7 +204,8 @@ def format_summary_table(summary: dict[int, dict[int, dict[str, Any]]]) -> str:
         for k, entry in sorted(k_dict.items()):
             k_str = str(k)
             e2e_str = f"{entry['e2e_s']:.2f}"
-            speedup_str = f"{entry['speedup']:.2f}"
+            speedup = entry["speedup"]
+            speedup_str = f"{speedup:.2f}" if speedup is not None else "-"
             if entry["acceptance_rate"] is not None:
                 ar_str = f"{entry['acceptance_rate'] * 100:.2f}%"
             else:

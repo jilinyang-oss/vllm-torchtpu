@@ -450,7 +450,17 @@ size (`SPEC_BS_LIST`) × speculative draft tokens (`SPEC_K_LIST`) on the
    `vllm bench serve --dataset-name spec_bench --max-concurrency <BS>`.
 3. Saves per-cell results to `bs<BS>/k<K>_rep<N>.json` and aggregates mean E2E
    time, speedup vs. `K=0`, and acceptance rate via `summarize_spec_bench.py`
-   into `spec_benchmark_summary.json` and `spec_benchmark_summary.md`.
+   into `spec_benchmark_summary.json` and `spec_benchmark_summary.md`:
+   - `e2e_s`: averages finite JSON numbers per `K` (skipping missing or
+     non-numeric values, booleans, and strings including numeric strings; `0.0`
+     if none) and rounds to 2 decimals.
+   - `speedup`: divides unrounded per-`K` mean durations (`K=0` over `K`) and
+     rounds only the final ratio to 2 decimals with Python `round`
+     (half-to-even), so it can differ from the ratio of displayed `e2e_s`
+     values. A valid `K=0` row is `1.0` in JSON (`1.00` in the table); if the
+     `K=0` baseline is missing, any parsed rep in `K=0` or `K` lacks a finite,
+     strictly positive JSON number, or the ratio is not finite, it is `null` in
+     JSON (`-` in the table).
 
 ```bash
 ./scripts/vllm/benchmarking/run_benchmarks.sh --config qwen3-0.6b-ngram
